@@ -2,6 +2,8 @@ module marketdata/tools
 
 go 1.26.7
 
+toolchain go1.27.5
+
 tool (
 	github.com/bufbuild/buf/cmd/buf
 	golang.org/x/vuln/cmd/govulncheck
