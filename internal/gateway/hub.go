@@ -33,19 +33,22 @@ type channelState struct {
 
 func NewHub() *Hub { return &Hub{channels: make(map[string]*channelState)} }
 
-// Subscribe adds s to channel and returns the channel's latest message (nil
-// if none yet), so the client gets current state without waiting.
-func (h *Hub) Subscribe(channel string, s subscriber) (last []byte) {
+// Subscribe adds s to channel and queues the channel's latest message to it,
+// if there is one, so the client gets current state without waiting. The
+// snapshot is queued under the lock: any Publish that sees s takes the lock
+// later, so its message is queued after the snapshot, never before.
+func (h *Hub) Subscribe(channel string, s subscriber) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	st := h.state(channel)
-	if slices.Contains(st.subs, s) {
-		return st.last
+	if !slices.Contains(st.subs, s) {
+		subs := make([]subscriber, len(st.subs), len(st.subs)+1)
+		copy(subs, st.subs)
+		st.subs = append(subs, s)
 	}
-	subs := make([]subscriber, len(st.subs), len(st.subs)+1)
-	copy(subs, st.subs)
-	st.subs = append(subs, s)
-	return st.last
+	if st.last != nil && !s.enqueue(st.last) {
+		s.slow()
+	}
 }
 
 func (h *Hub) Unsubscribe(channel string, s subscriber) {

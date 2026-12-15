@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,8 +59,45 @@ func TestHubRoutesByChannel(t *testing.T) {
 func TestHubSnapshotForNewSubscriber(t *testing.T) {
 	h := NewHub()
 	h.Publish("candles:x:A:1m", []byte("latest"))
-	if last := h.Subscribe("candles:x:A:1m", &fakeSub{room: 1}); string(last) != "latest" {
-		t.Errorf("snapshot = %q", last)
+	s := &fakeSub{room: 1}
+	h.Subscribe("candles:x:A:1m", s)
+	if len(s.got) != 1 || string(s.got[0]) != "latest" {
+		t.Errorf("snapshot = %q", s.got)
+	}
+}
+
+// racingSub publishes a newer message on its channel while its snapshot is
+// being queued, the moment the race used to put the live message first.
+type racingSub struct {
+	mu   sync.Mutex
+	got  []string
+	hub  *Hub
+	done chan struct{}
+}
+
+func (r *racingSub) enqueue(m []byte) bool {
+	r.mu.Lock()
+	first := len(r.got) == 0
+	r.got = append(r.got, string(m))
+	r.mu.Unlock()
+	if first {
+		go func() { r.hub.Publish("c", []byte("live")); close(r.done) }()
+		time.Sleep(20 * time.Millisecond) // give Publish the chance to overtake
+	}
+	return true
+}
+func (r *racingSub) slow() {}
+
+func TestHubSnapshotIsQueuedBeforeLiveMessages(t *testing.T) {
+	h := NewHub()
+	h.Publish("c", []byte("snapshot"))
+	r := &racingSub{hub: h, done: make(chan struct{})}
+	h.Subscribe("c", r)
+	<-r.done
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !slices.Equal(r.got, []string{"snapshot", "live"}) {
+		t.Errorf("order = %q, want snapshot first", r.got)
 	}
 }
 
