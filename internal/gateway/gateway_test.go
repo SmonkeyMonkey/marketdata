@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -98,6 +99,33 @@ func TestHubSnapshotIsQueuedBeforeLiveMessages(t *testing.T) {
 	defer r.mu.Unlock()
 	if !slices.Equal(r.got, []string{"snapshot", "live"}) {
 		t.Errorf("order = %q, want snapshot first", r.got)
+	}
+}
+
+func TestHubForgetsChannelsNobodyNeeds(t *testing.T) {
+	h := NewHub()
+	s := &fakeSub{room: 10}
+	for i := range 100 { // made-up names, subscribed and left
+		ch := "trades:x:" + strconv.Itoa(i)
+		h.Subscribe(ch, s)
+		h.Unsubscribe(ch, s)
+	}
+	h.Send("alerts:rule:1", []byte("fired")) // nobody listening
+	if n := len(h.channels); n != 0 {
+		t.Errorf("channels kept = %d, want 0", n)
+	}
+
+	h.Subscribe("alerts:rule:2", s)
+	if n := h.Send("alerts:rule:2", []byte("fired")); n != 1 {
+		t.Errorf("rule alert delivered = %d, want 1", n)
+	}
+	h.Unsubscribe("alerts:rule:2", s)
+
+	h.Publish("trades:x:BTC", []byte("last")) // market channel: snapshot kept
+	h.Subscribe("trades:x:BTC", s)
+	h.Unsubscribe("trades:x:BTC", s)
+	if _, ok := h.channels["trades:x:BTC"]; !ok || len(h.channels) != 1 {
+		t.Errorf("channels = %v, want only the market channel with its snapshot", h.channels)
 	}
 }
 
