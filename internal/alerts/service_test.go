@@ -191,6 +191,23 @@ func TestRuleFiresOnceAndSurvivesRestart(t *testing.T) {
 	}
 }
 
+// A snapshot trade replays history: its price may be from before the rule
+// existed, so it must not fire the rule. The next live trade still does.
+func TestSnapshotTradeDoesNotFireRule(t *testing.T) {
+	k := newCluster(t)
+	h := start(t, k)
+	defer h.stop()
+	r := h.createRule("above", "100000")
+
+	old := trade("s1", "100200", "0.1")
+	old.Snapshot = true
+	sendTrades(t, k, old, trade("l1", "100100", "0.1"))
+	alerts := readAlerts(t, k, 1, 3*time.Second)
+	if len(alerts) != 1 || alerts[0].RuleID != r.ID || alerts[0].TradeID != "l1" {
+		t.Fatalf("alerts = %+v, want one, for the live trade l1", alerts)
+	}
+}
+
 func TestWhaleAlertAndValidation(t *testing.T) {
 	k := newCluster(t)
 	h := start(t, k)
