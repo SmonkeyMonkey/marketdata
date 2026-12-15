@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -207,28 +208,31 @@ func (c *client) handle(req request) {
 			return
 		}
 		var added []string
-		var snapshots [][]byte
+		limited := false
 		for _, ch := range req.Channels {
-			if _, ok := c.subs[ch]; ok {
+			if _, ok := c.subs[ch]; ok || slices.Contains(added, ch) {
 				continue
 			}
-			if len(c.subs) >= c.srv.opts.MaxSubscriptions {
-				c.mu.Unlock()
-				c.reply(control("error", "subscription limit reached", added))
-				return
+			if len(c.subs)+len(added) >= c.srv.opts.MaxSubscriptions {
+				limited = true
+				break
 			}
-			c.subs[ch] = struct{}{}
 			added = append(added, ch)
-			if last := c.srv.hub.Subscribe(ch, c); last != nil {
-				snapshots = append(snapshots, last)
-			}
+		}
+		// The reply goes first; each Subscribe then queues its channel's
+		// snapshot ahead of any live message. Channels added before the limit
+		// stay subscribed either way.
+		if limited {
+			c.reply(control("error", "subscription limit reached", added))
+		} else {
+			c.reply(control("subscribed", "", req.Channels))
+		}
+		for _, ch := range added {
+			c.subs[ch] = struct{}{}
+			c.srv.hub.Subscribe(ch, c)
 		}
 		c.mu.Unlock()
 		c.srv.opts.Metrics.Subscriptions(len(added))
-		c.reply(control("subscribed", "", req.Channels))
-		for _, m := range snapshots {
-			c.reply(m)
-		}
 	case "unsubscribe":
 		c.mu.Lock()
 		n := 0

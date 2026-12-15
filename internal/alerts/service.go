@@ -229,11 +229,13 @@ func (s *Service) evaluate(r *kgo.Record) {
 		return // copy from the second ingester
 	}
 	s.seen.Add(k, t.TradeID)
-	s.idx.Match(t.Exchange, t.Symbol, t.Price, func(rule model.AlertRule) {
-		firedRules = append(firedRules, rule.ID)
-		alerts = append(alerts, ruleAlert(rule, t))
-	})
-	if !t.Snapshot { // replayed history must not look like a live whale or move
+	// Replayed history must not fire a rule (its price may predate the rule)
+	// or look like a live whale or move.
+	if !t.Snapshot {
+		s.idx.Match(t.Exchange, t.Symbol, t.Price, func(rule model.AlertRule) {
+			firedRules = append(firedRules, rule.ID)
+			alerts = append(alerts, ruleAlert(rule, t))
+		})
 		if a, ok := s.whale.Check(t); ok {
 			alerts = append(alerts, a)
 		}

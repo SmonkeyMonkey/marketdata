@@ -75,6 +75,23 @@ func TestRemoveAndReplace(t *testing.T) {
 	}
 }
 
+// Below 1e-8 the fixed-point values of a rule and a trade can be equal while
+// the prices are not; the exact prices must decide.
+func TestSubFixedPointPrecision(t *testing.T) {
+	x := NewIndex()
+	_ = x.Put(rule("above", model.Above, "0.000012345"))
+	_ = x.Put(rule("below", model.Below, "0.000012341"))
+	if got := fired(x, "0.00001234"); !slices.Equal(got, []string{"below"}) {
+		t.Errorf("0.00001234 fired %v, want only below", got)
+	}
+	if got := fired(x, "0.000012344"); len(got) != 0 {
+		t.Errorf("0.000012344 fired %v, want none", got)
+	}
+	if got := fired(x, "0.000012345"); !slices.Equal(got, []string{"above"}) {
+		t.Errorf("0.000012345 fired %v, want above", got)
+	}
+}
+
 // Random operations checked against a brute-force model.
 func TestMatchesBruteForce(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))

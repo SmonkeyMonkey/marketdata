@@ -6,7 +6,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,8 +60,72 @@ func TestHubRoutesByChannel(t *testing.T) {
 func TestHubSnapshotForNewSubscriber(t *testing.T) {
 	h := NewHub()
 	h.Publish("candles:x:A:1m", []byte("latest"))
-	if last := h.Subscribe("candles:x:A:1m", &fakeSub{room: 1}); string(last) != "latest" {
-		t.Errorf("snapshot = %q", last)
+	s := &fakeSub{room: 1}
+	h.Subscribe("candles:x:A:1m", s)
+	if len(s.got) != 1 || string(s.got[0]) != "latest" {
+		t.Errorf("snapshot = %q", s.got)
+	}
+}
+
+// racingSub publishes a newer message on its channel while its snapshot is
+// being queued, the moment the race used to put the live message first.
+type racingSub struct {
+	mu   sync.Mutex
+	got  []string
+	hub  *Hub
+	done chan struct{}
+}
+
+func (r *racingSub) enqueue(m []byte) bool {
+	r.mu.Lock()
+	first := len(r.got) == 0
+	r.got = append(r.got, string(m))
+	r.mu.Unlock()
+	if first {
+		go func() { r.hub.Publish("c", []byte("live")); close(r.done) }()
+		time.Sleep(20 * time.Millisecond) // give Publish the chance to overtake
+	}
+	return true
+}
+func (r *racingSub) slow() {}
+
+func TestHubSnapshotIsQueuedBeforeLiveMessages(t *testing.T) {
+	h := NewHub()
+	h.Publish("c", []byte("snapshot"))
+	r := &racingSub{hub: h, done: make(chan struct{})}
+	h.Subscribe("c", r)
+	<-r.done
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !slices.Equal(r.got, []string{"snapshot", "live"}) {
+		t.Errorf("order = %q, want snapshot first", r.got)
+	}
+}
+
+func TestHubForgetsChannelsNobodyNeeds(t *testing.T) {
+	h := NewHub()
+	s := &fakeSub{room: 10}
+	for i := range 100 { // made-up names, subscribed and left
+		ch := "trades:x:" + strconv.Itoa(i)
+		h.Subscribe(ch, s)
+		h.Unsubscribe(ch, s)
+	}
+	h.Send("alerts:rule:1", []byte("fired")) // nobody listening
+	if n := len(h.channels); n != 0 {
+		t.Errorf("channels kept = %d, want 0", n)
+	}
+
+	h.Subscribe("alerts:rule:2", s)
+	if n := h.Send("alerts:rule:2", []byte("fired")); n != 1 {
+		t.Errorf("rule alert delivered = %d, want 1", n)
+	}
+	h.Unsubscribe("alerts:rule:2", s)
+
+	h.Publish("trades:x:BTC", []byte("last")) // market channel: snapshot kept
+	h.Subscribe("trades:x:BTC", s)
+	h.Unsubscribe("trades:x:BTC", s)
+	if _, ok := h.channels["trades:x:BTC"]; !ok || len(h.channels) != 1 {
+		t.Errorf("channels = %v, want only the market channel with its snapshot", h.channels)
 	}
 }
 
@@ -232,6 +299,42 @@ func TestRejectsBadRequests(t *testing.T) {
 	if m := recv(t, c); m.Type != "error" {
 		t.Errorf("unknown op: %+v", m)
 	}
+}
+
+// Channels added before the limit was hit stay subscribed: they are counted
+// and their snapshots are sent.
+func TestPartialSubscribeAtLimit(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	e := newEnv(t, Options{MaxSubscriptions: 2, Metrics: metrics.NewGateway(reg)})
+	b, _ := encodeTrade(trade, time.Now())
+	e.hub.Publish("trades:a:X", b)
+
+	c := dial(t, e.url)
+	send(t, c, request{Op: "subscribe", Channels: []string{"trades:a:X", "trades:a:Y", "trades:a:Z"}})
+	if m := recv(t, c); m.Type != "error" || !slices.Equal(m.Channels, []string{"trades:a:X", "trades:a:Y"}) {
+		t.Fatalf("limit reply = %+v", m)
+	}
+	if m := recv(t, c); m.Type != "trade" {
+		t.Errorf("snapshot of an added channel not sent, got %+v", m)
+	}
+	if got := gaugeValue(t, reg, "subscriptions"); got != 2 {
+		t.Errorf("subscriptions gauge = %v, want 2", got)
+	}
+}
+
+func gaugeValue(t *testing.T, reg *prometheus.Registry, suffix string) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if strings.HasSuffix(mf.GetName(), "_"+suffix) {
+			return mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatalf("metric *_%s not found", suffix)
+	return 0
 }
 
 func TestSlowClientIsDisconnected(t *testing.T) {

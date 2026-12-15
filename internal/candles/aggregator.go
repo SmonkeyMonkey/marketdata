@@ -2,7 +2,8 @@
 //
 // Candles are bucketed by exchange time and closed by a per-symbol event-time
 // watermark: a bucket closes once a trade at least Lateness past its end
-// arrives, or, for quiet symbols, once no trade has come for Idle (wall time).
+// arrives, or, for quiet symbols, once no trade has come for Idle (wall time)
+// and the symbol's partition has been read that far.
 // A closed bucket is never reopened; trades that arrive for it later are
 // counted as late and dropped.
 package candles
@@ -43,6 +44,7 @@ func (s *Stats) Open() int64            { return s.OpenCandles.Load() }
 type Aggregator struct {
 	cfg   Config
 	keys  map[string]*keyState
+	parts map[int32]*partClock
 	seen  *dedup.Window
 	known Boundaries
 	Stats Stats
@@ -58,6 +60,24 @@ type keyState struct {
 	open   map[time.Duration]map[int64]*openCandle
 }
 
+// partClock tracks how far a partition has been read in exchange time. While a
+// backlog is replayed it lags wall time, so quiet symbols are not closed ahead
+// of trades still waiting in Kafka.
+type partClock struct {
+	watermark time.Time // max exchange time read from the partition
+	lastWall  time.Time // wall time of the last record read from it
+}
+
+// at estimates the partition's exchange time at wall time now: its watermark,
+// advanced by the wall time it has been silent, never past now.
+func (p *partClock) at(now time.Time) time.Time {
+	t := p.watermark.Add(now.Sub(p.lastWall))
+	if t.After(now) {
+		return now
+	}
+	return t
+}
+
 type openCandle struct {
 	c model.Candle
 	// firstOffset is the Kafka offset of the first trade in the candle. The
@@ -70,6 +90,7 @@ func New(cfg Config) *Aggregator {
 	return &Aggregator{
 		cfg:   cfg,
 		keys:  make(map[string]*keyState),
+		parts: make(map[int32]*partClock),
 		seen:  dedup.NewWindow(cfg.DedupWindow),
 		known: Boundaries{},
 	}
@@ -88,6 +109,7 @@ func (a *Aggregator) Restore(b Boundaries) {
 // Add feeds one trade read from partition at offset.
 func (a *Aggregator) Add(t model.Trade, partition int32, offset int64, now time.Time, emit Emit) {
 	key := t.Exchange + ":" + t.Symbol
+	a.advance(partition, t.ExchangeTime, now)
 	if a.seen.Seen(key, t.TradeID) {
 		a.Stats.Duplicates.Add(1)
 		return
@@ -124,14 +146,31 @@ func (a *Aggregator) Add(t model.Trade, partition int32, offset int64, now time.
 	a.closeThrough(key, ks, ks.watermark.Add(-a.cfg.Lateness), emit)
 }
 
-// Tick closes candles of symbols that have been quiet for Idle, using wall
-// time in place of the watermark. Call it periodically.
+// Tick closes candles of symbols that have been quiet for Idle, using their
+// partition's clock in place of the watermark. Call it periodically.
 func (a *Aggregator) Tick(now time.Time, emit Emit) {
 	for key, ks := range a.keys {
-		if now.Sub(ks.lastWall) >= a.cfg.Idle {
-			a.closeThrough(key, ks, now.Add(-a.cfg.Lateness), emit)
+		if now.Sub(ks.lastWall) < a.cfg.Idle {
+			continue
 		}
+		p, ok := a.parts[ks.partition]
+		if !ok {
+			continue
+		}
+		a.closeThrough(key, ks, p.at(now).Add(-a.cfg.Lateness), emit)
 	}
+}
+
+func (a *Aggregator) advance(partition int32, exchangeTime, now time.Time) {
+	p, ok := a.parts[partition]
+	if !ok {
+		p = &partClock{}
+		a.parts[partition] = p
+	}
+	if exchangeTime.After(p.watermark) {
+		p.watermark = exchangeTime
+	}
+	p.lastWall = now
 }
 
 // SafeOffsets returns, per partition, the offset of the oldest trade still
@@ -155,6 +194,9 @@ func (a *Aggregator) SafeOffsets() map[int32]int64 {
 // reassigned to another consumer. Their open candles are discarded: the new
 // owner rebuilds them from the committed offset.
 func (a *Aggregator) Drop(partitions map[int32]bool) {
+	for p := range partitions {
+		delete(a.parts, p)
+	}
 	for key, ks := range a.keys {
 		if !partitions[ks.partition] {
 			continue

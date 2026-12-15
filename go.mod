@@ -1,8 +1,8 @@
 module marketdata
 
-go 1.26.5
+go 1.27.0
 
-toolchain go1.26.11
+toolchain go1.27.5
 
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.51.0

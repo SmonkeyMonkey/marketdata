@@ -60,6 +60,45 @@ func TestTruncateKeepsBest(t *testing.T) {
 	}
 }
 
+// Prices past ~9.2e8 used to overflow the int64 key (price * 1e10) and
+// prices finer than 1e-10 to collide; both must keep their own sorted levels.
+func TestExtremePricesKeepOrder(t *testing.T) {
+	b := New()
+	b.SetBid(d("1500000000"), d("1"))
+	b.SetBid(d("1500000001"), d("2"))
+	b.SetAsk(d("1500000002"), d("3"))
+	bids, asks := b.Top(10)
+	if got := prices(bids); !slices.Equal(got, []string{"1500000001x2", "1500000000x1"}) {
+		t.Errorf("large bids = %v", got)
+	}
+	if got := prices(asks); !slices.Equal(got, []string{"1500000002x3"}) || b.Crossed() {
+		t.Errorf("large asks = %v, crossed = %v", got, b.Crossed())
+	}
+
+	b = New()
+	b.SetAsk(d("0.000000000012"), d("1"))
+	b.SetAsk(d("0.000000000011"), d("2"))
+	if _, asks := b.Top(10); !slices.Equal(prices(asks), []string{"0.000000000011x2", "0.000000000012x1"}) {
+		t.Errorf("tiny asks = %v", prices(asks))
+	}
+}
+
+func TestKeyFastPathMatchesSlowPath(t *testing.T) {
+	slow := func(p decimal.Decimal) priceKey {
+		whole := p.IntPart()
+		return priceKey{whole, p.Sub(decimal.NewFromInt(whole)).Shift(fracScale).IntPart()}
+	}
+	for _, s := range []string{"0", "1", "64000.5", "0.00001234", "0.000000000000000001",
+		"123456789.123456789", "99999999999.99", "12345678901234567890.5"} {
+		if p := d(s); key(p) != slow(p) {
+			t.Errorf("key(%s) = %+v, want %+v", s, key(p), slow(p))
+		}
+	}
+	if p := decimal.New(15, 8); key(p) != (priceKey{1_500_000_000, 0}) { // positive exponent
+		t.Errorf("key(1.5e9) = %+v", key(p))
+	}
+}
+
 // Random updates against a plain map, compared after every operation.
 func TestMatchesReference(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))

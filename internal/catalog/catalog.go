@@ -27,8 +27,14 @@ type Cache struct {
 }
 
 type entry struct {
-	mu   sync.Mutex // serialises fetches of this exchange
-	at   time.Time
+	mu sync.Mutex // serialises fetches of this exchange and guards the fields below
+	at time.Time
+	snapshot
+}
+
+// snapshot is one fetched catalog. It is never modified after it is built: a
+// refresh replaces it, so readers may use it without holding a lock.
+type snapshot struct {
 	list []exchange.Instrument
 	set  map[string]bool
 }
@@ -47,26 +53,26 @@ func (c *Cache) Exchanges() []string {
 }
 
 func (c *Cache) Get(ctx context.Context, exchangeName string) ([]exchange.Instrument, error) {
-	e, err := c.load(ctx, exchangeName)
+	s, err := c.load(ctx, exchangeName)
 	if err != nil {
 		return nil, err
 	}
-	return e.list, nil
+	return s.list, nil
 }
 
 // Has reports whether the exchange lists symbol as tradable.
 func (c *Cache) Has(ctx context.Context, exchangeName, symbol string) (bool, error) {
-	e, err := c.load(ctx, exchangeName)
+	s, err := c.load(ctx, exchangeName)
 	if err != nil {
 		return false, err
 	}
-	return e.set[symbol], nil
+	return s.set[symbol], nil
 }
 
-func (c *Cache) load(ctx context.Context, name string) (*entry, error) {
+func (c *Cache) load(ctx context.Context, name string) (snapshot, error) {
 	fetch, ok := c.fetchers[name]
 	if !ok {
-		return nil, fmt.Errorf("unknown exchange %q", name)
+		return snapshot{}, fmt.Errorf("unknown exchange %q", name)
 	}
 	c.mu.Lock()
 	e, ok := c.entries[name]
@@ -79,20 +85,20 @@ func (c *Cache) load(ctx context.Context, name string) (*entry, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.list != nil && c.now().Sub(e.at) < c.ttl {
-		return e, nil
+		return e.snapshot, nil
 	}
 	list, err := fetch(ctx)
 	if err != nil {
 		if e.list != nil {
-			return e, nil // stale beats nothing
+			return e.snapshot, nil // stale beats nothing
 		}
-		return nil, fmt.Errorf("%s catalog: %w", name, err)
+		return snapshot{}, fmt.Errorf("%s catalog: %w", name, err)
 	}
 	slices.SortFunc(list, func(a, b exchange.Instrument) int { return strings.Compare(a.Symbol, b.Symbol) })
 	set := make(map[string]bool, len(list))
 	for _, in := range list {
 		set[in.Symbol] = true
 	}
-	e.list, e.set, e.at = list, set, c.now()
-	return e, nil
+	e.snapshot, e.at = snapshot{list: list, set: set}, c.now()
+	return e.snapshot, nil
 }

@@ -3,6 +3,7 @@
 package book
 
 import (
+	"cmp"
 	"slices"
 
 	"github.com/shopspring/decimal"
@@ -10,11 +11,41 @@ import (
 	"marketdata/internal/model"
 )
 
-// priceScale turns prices into int64 keys (10 decimals covers every tick
-// size we see, e.g. 0.00000001 BTC).
-const priceScale = 10
+// fracScale is how many decimals of a price its key keeps: far finer than any
+// tick size.
+const fracScale = 18
 
-func key(p decimal.Decimal) int64 { return p.Shift(priceScale).IntPart() }
+// priceKey is a price as two integers, its whole part and fracScale decimals
+// of its fraction, so keys compare without allocating decimals. A single
+// int64 with 10 decimals would overflow above ~9.2e8; this holds whole parts
+// up to ~9.2e18.
+type priceKey struct{ whole, frac int64 }
+
+func key(p decimal.Decimal) priceKey {
+	// Fast path, no allocation: a price is coefficient * 10^exponent, and
+	// exchange prices have small coefficients and at most a few decimals.
+	if exp := p.Exponent(); exp <= 0 && exp >= -fracScale && p.Coefficient().IsInt64() {
+		c, pow := p.CoefficientInt64(), pow10[-exp]
+		return priceKey{c / pow, c % pow * pow10[fracScale+exp]}
+	}
+	whole := p.IntPart()
+	return priceKey{whole, p.Sub(decimal.NewFromInt(whole)).Shift(fracScale).IntPart()}
+}
+
+var pow10 = func() (p [fracScale + 1]int64) {
+	p[0] = 1
+	for i := 1; i < len(p); i++ {
+		p[i] = p[i-1] * 10
+	}
+	return p
+}()
+
+func (k priceKey) cmp(o priceKey) int {
+	if k.whole != o.whole {
+		return cmp.Compare(k.whole, o.whole)
+	}
+	return cmp.Compare(k.frac, o.frac)
+}
 
 // Book is one market's L2 book. Not safe for concurrent use.
 type Book struct {
@@ -32,23 +63,19 @@ func New() *Book {
 // ~38k levels).
 type side struct {
 	bids   bool
-	sizes  map[int64]model.BookLevel
-	sorted []int64 // worst ... best
+	sizes  map[priceKey]model.BookLevel
+	sorted []priceKey // worst ... best
 }
 
-func newSide(bids bool) side { return side{bids: bids, sizes: map[int64]model.BookLevel{}} }
+func newSide(bids bool) side { return side{bids: bids, sizes: map[priceKey]model.BookLevel{}} }
 
 // cmp orders keys worst-to-best: bids ascending (best = highest last),
 // asks descending (best = lowest last).
-func (s *side) cmp(a, b int64) int {
-	switch {
-	case a == b:
-		return 0
-	case (a < b) == s.bids:
-		return -1
-	default:
-		return 1
+func (s *side) cmp(a, b priceKey) int {
+	if s.bids {
+		return a.cmp(b)
 	}
+	return b.cmp(a)
 }
 
 func (s *side) set(price, size decimal.Decimal) {
@@ -120,5 +147,5 @@ func (b *Book) Crossed() bool {
 	if len(b.bids.sorted) == 0 || len(b.asks.sorted) == 0 {
 		return false
 	}
-	return b.bids.sorted[len(b.bids.sorted)-1] >= b.asks.sorted[len(b.asks.sorted)-1]
+	return b.bids.sorted[len(b.bids.sorted)-1].cmp(b.asks.sorted[len(b.asks.sorted)-1]) >= 0
 }

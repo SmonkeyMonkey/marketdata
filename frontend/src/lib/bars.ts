@@ -85,42 +85,47 @@ export class BarBuilder {
     return rows.map(barFromCandle)
   }
 
-  /** Returns the updated bar, or null for a trade already covered by a closed candle. */
+  /**
+   * Returns the updated bar, or null for a trade already covered by a closed
+   * candle or older than the bars still open.
+   */
   trade(t: TradeMsg): Bar | null {
     const time = sec(t.time)
     const base = floorTo(time, this.baseStep)
-    const b = this.bucket(floorTo(time, this.step))
-    if (base <= b.lastBase) return null
-    b.pending.set(base, addTrade(b.pending.get(base), floorTo(time, this.step), t))
-    return this.bar(floorTo(time, this.step))
+    const start = floorTo(time, this.step)
+    const b = this.bucket(start)
+    if (!b || base <= b.lastBase) return null
+    b.pending.set(base, addTrade(b.pending.get(base), start, t))
+    return this.bar(b, start)
   }
 
   candle(c: CandleMsg): Bar | null {
     const base = sec(c.start)
     const start = floorTo(base, this.step)
     const b = this.bucket(start)
-    if (base <= b.lastBase) return null // already rolled up
+    if (!b || base <= b.lastBase) return null // too old or already rolled up
     b.closed = combine(b.closed, { ...barFromCandle(c), time: start })
     b.lastBase = base
     for (const k of b.pending.keys()) if (k <= base) b.pending.delete(k)
-    return this.bar(start)
+    return this.bar(b, start)
   }
 
-  private bucket(start: number): Bucket {
+  /**
+   * Keeps the current and the previous bucket (its last base candle can close
+   * after the next bucket started); undefined for a start older than both.
+   */
+  private bucket(start: number): Bucket | undefined {
     let b = this.buckets.get(start)
-    if (!b) {
-      b = { lastBase: -1, pending: new Map() }
-      this.buckets.set(start, b)
-      // Keep the current and the previous bucket (its last base candle can
-      // close after the next bucket started).
-      const keys = [...this.buckets.keys()].sort((x, y) => y - x)
-      for (const k of keys.slice(2)) this.buckets.delete(k)
-    }
+    if (b) return b
+    const keys = [...this.buckets.keys()].sort((x, y) => y - x)
+    if (keys.length >= 2 && start < keys[1]!) return undefined
+    b = { lastBase: -1, pending: new Map() }
+    this.buckets.set(start, b)
+    for (const k of [start, ...keys].sort((x, y) => y - x).slice(2)) this.buckets.delete(k)
     return b
   }
 
-  private bar(start: number): Bar {
-    const b = this.buckets.get(start)!
+  private bar(b: Bucket, start: number): Bar {
     let bar = b.closed
     for (const k of [...b.pending.keys()].sort((x, y) => x - y)) bar = combine(bar, b.pending.get(k))
     return { ...bar!, time: start }

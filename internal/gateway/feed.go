@@ -145,10 +145,12 @@ func (f *Feed) handle(r *kgo.Record) {
 			break
 		}
 		// An alert goes to its symbol's channel and, for user rules, to the
-		// rule's own channel. Each channel gets its own encoding.
+		// rule's own channel. Each channel gets its own encoding. A rule
+		// channel keeps no snapshot (one would stay in memory per rule for
+		// good); the symbol channel does.
 		if a.RuleID != "" {
 			if b, err := encodeAlert(a, RuleChannel(a.RuleID), now); err == nil {
-				f.metrics.Published("alert", f.hub.Publish(RuleChannel(a.RuleID), b), 0)
+				f.metrics.Published("alert", f.hub.Send(RuleChannel(a.RuleID), b), 0)
 			}
 		}
 		kind, channel = "alert", AlertsChannel(a.Exchange, a.Symbol)

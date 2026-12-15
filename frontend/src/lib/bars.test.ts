@@ -55,6 +55,15 @@ describe('BarBuilder (5m from 1m candles + trades)', () => {
     expect(prev.volume).toBe(3)
   })
 
+  it('ignores a trade or candle older than the two open bars', () => {
+    const b = new BarBuilder('5m')
+    b.trade(trade('2026-11-18T12:05:01Z', '100'))
+    b.trade(trade('2026-11-18T12:10:01Z', '101'))
+    expect(b.trade(trade('2026-11-18T12:00:30Z', '90'))).toBeNull() // e.g. a replayed snapshot trade
+    expect(b.candle(candle('2026-11-18T12:00:00Z', 1, 1, 1, 1, 1))).toBeNull()
+    expect(b.trade(trade('2026-11-18T12:05:30Z', '102'))).toMatchObject({ time: t0 + 300, close: 102 })
+  })
+
   it('1s and 1m are their own base: a closed candle is the bar', () => {
     const b = new BarBuilder('1m')
     b.trade(trade('2026-11-18T12:00:10Z', '100'))

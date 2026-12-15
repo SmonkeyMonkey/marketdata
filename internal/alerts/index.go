@@ -12,7 +12,10 @@ import (
 )
 
 // priceScale turns decimal prices into int64 fixed point (8 decimals), so the
-// hot path compares integers instead of allocating decimals.
+// hot path compares integers instead of allocating decimals. The conversion
+// truncates: two prices with the same fixed-point value can still differ
+// (0.000012345 and 0.00001234), so equal values are settled by comparing the
+// decimals themselves.
 const priceScale = 8
 
 func toFixed(d decimal.Decimal) int64 { return d.Shift(priceScale).IntPart() }
@@ -57,8 +60,8 @@ func (x *Index) Put(r model.AlertRule) error {
 	b, ok := x.books[k]
 	if !ok {
 		b = &book{
-			above: &ruleHeap{less: func(a, b int64) bool { return a < b }},
-			below: &ruleHeap{less: func(a, b int64) bool { return a > b }},
+			above: &ruleHeap{less: func(a, b *entry) bool { return comparePrice(a, b.px, b.rule.Price) < 0 }},
+			below: &ruleHeap{less: func(a, b *entry) bool { return comparePrice(a, b.px, b.rule.Price) > 0 }},
 		}
 		x.books[k] = b
 	}
@@ -90,15 +93,28 @@ func (x *Index) Match(exchange, symbol string, price decimal.Decimal, fire func(
 		return
 	}
 	px := toFixed(price)
-	for b.above.Len() > 0 && b.above.items[0].px <= px {
+	for b.above.Len() > 0 && comparePrice(b.above.items[0], px, price) <= 0 {
 		e := heap.Pop(b.above).(*entry)
 		delete(x.byID, e.rule.ID)
 		fire(e.rule)
 	}
-	for b.below.Len() > 0 && b.below.items[0].px >= px {
+	for b.below.Len() > 0 && comparePrice(b.below.items[0], px, price) >= 0 {
 		e := heap.Pop(b.below).(*entry)
 		delete(x.byID, e.rule.ID)
 		fire(e.rule)
+	}
+}
+
+// comparePrice compares e's rule price with price (px is its fixed-point
+// value): -1, 0 or +1. The integers decide unless they are equal.
+func comparePrice(e *entry, px int64, price decimal.Decimal) int {
+	switch {
+	case e.px < px:
+		return -1
+	case e.px > px:
+		return 1
+	default:
+		return e.rule.Price.Cmp(price)
 	}
 }
 
@@ -130,11 +146,11 @@ func (x *Index) List(exchange, symbol string, limit int) []model.AlertRule {
 // rule can be removed in O(log n).
 type ruleHeap struct {
 	items []*entry
-	less  func(a, b int64) bool
+	less  func(a, b *entry) bool
 }
 
 func (h *ruleHeap) Len() int           { return len(h.items) }
-func (h *ruleHeap) Less(i, j int) bool { return h.less(h.items[i].px, h.items[j].px) }
+func (h *ruleHeap) Less(i, j int) bool { return h.less(h.items[i], h.items[j]) }
 func (h *ruleHeap) Swap(i, j int) {
 	h.items[i], h.items[j] = h.items[j], h.items[i]
 	h.items[i].pos, h.items[j].pos = i, j

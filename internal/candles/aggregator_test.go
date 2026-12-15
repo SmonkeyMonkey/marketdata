@@ -123,6 +123,28 @@ func TestIdleSymbolIsClosedByWallClock(t *testing.T) {
 	}
 }
 
+// While a backlog is replayed, a quiet symbol must not be closed up to wall
+// time: its next trades are still in Kafka.
+func TestIdleDuringBacklogFollowsPartitionTime(t *testing.T) {
+	a, s := New(cfg()), &sink{}
+	wall := t0.Add(3 * time.Hour) // replaying trades from three hours ago
+	a.Add(trade(1, 0, "100", "1", model.SideBuy), 0, 1, wall, s.emit)
+
+	// Other symbols of the same partition keep the replay going for 10s of
+	// wall time but only 30s of exchange time.
+	other := trade(2, 30*time.Second, "1", "1", model.SideBuy)
+	other.Symbol = "ETH-USD"
+	a.Add(other, 0, 2, wall.Add(10*time.Second), s.emit)
+	a.Tick(wall.Add(10*time.Second), s.emit)
+
+	// BTC's next trade, at 1m30s, is not late: wall time is hours ahead, but
+	// the partition has only been read up to 30s.
+	a.Add(trade(3, 90*time.Second, "101", "1", model.SideBuy), 0, 3, wall.Add(11*time.Second), s.emit)
+	if a.Stats.Late.Load() != 0 {
+		t.Fatalf("late = %d, want 0: the backlog trade was dropped", a.Stats.Late.Load())
+	}
+}
+
 func TestSafeOffsetsTrackOldestOpenCandle(t *testing.T) {
 	a, s := New(cfg()), &sink{}
 	a.Add(trade(1, 0, "100", "1", model.SideBuy), 3, 50, t0, s.emit)
