@@ -208,14 +208,14 @@ func (c *client) handle(req request) {
 		}
 		var added []string
 		var snapshots [][]byte
+		limited := false
 		for _, ch := range req.Channels {
 			if _, ok := c.subs[ch]; ok {
 				continue
 			}
 			if len(c.subs) >= c.srv.opts.MaxSubscriptions {
-				c.mu.Unlock()
-				c.reply(control("error", "subscription limit reached", added))
-				return
+				limited = true
+				break
 			}
 			c.subs[ch] = struct{}{}
 			added = append(added, ch)
@@ -224,8 +224,14 @@ func (c *client) handle(req request) {
 			}
 		}
 		c.mu.Unlock()
+		// Channels added before the limit stay subscribed: count them and
+		// send their snapshots either way.
 		c.srv.opts.Metrics.Subscriptions(len(added))
-		c.reply(control("subscribed", "", req.Channels))
+		if limited {
+			c.reply(control("error", "subscription limit reached", added))
+		} else {
+			c.reply(control("subscribed", "", req.Channels))
+		}
 		for _, m := range snapshots {
 			c.reply(m)
 		}

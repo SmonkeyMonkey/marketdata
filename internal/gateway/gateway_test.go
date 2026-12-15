@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -232,6 +233,42 @@ func TestRejectsBadRequests(t *testing.T) {
 	if m := recv(t, c); m.Type != "error" {
 		t.Errorf("unknown op: %+v", m)
 	}
+}
+
+// Channels added before the limit was hit stay subscribed: they are counted
+// and their snapshots are sent.
+func TestPartialSubscribeAtLimit(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	e := newEnv(t, Options{MaxSubscriptions: 2, Metrics: metrics.NewGateway(reg)})
+	b, _ := encodeTrade(trade, time.Now())
+	e.hub.Publish("trades:a:X", b)
+
+	c := dial(t, e.url)
+	send(t, c, request{Op: "subscribe", Channels: []string{"trades:a:X", "trades:a:Y", "trades:a:Z"}})
+	if m := recv(t, c); m.Type != "error" || !slices.Equal(m.Channels, []string{"trades:a:X", "trades:a:Y"}) {
+		t.Fatalf("limit reply = %+v", m)
+	}
+	if m := recv(t, c); m.Type != "trade" {
+		t.Errorf("snapshot of an added channel not sent, got %+v", m)
+	}
+	if got := gaugeValue(t, reg, "subscriptions"); got != 2 {
+		t.Errorf("subscriptions gauge = %v, want 2", got)
+	}
+}
+
+func gaugeValue(t *testing.T, reg *prometheus.Registry, suffix string) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if strings.HasSuffix(mf.GetName(), "_"+suffix) {
+			return mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatalf("metric *_%s not found", suffix)
+	return 0
 }
 
 func TestSlowClientIsDisconnected(t *testing.T) {
