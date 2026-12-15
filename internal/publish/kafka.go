@@ -18,10 +18,11 @@ import (
 // exchange:symbol, so all events of one instrument land in one partition and
 // keep their order.
 type Kafka struct {
-	client *kgo.Client
-	topics config.Kafka
-	log    *slog.Logger
-	failed atomic.Int64
+	client      *kgo.Client
+	topics      config.Kafka
+	log         *slog.Logger
+	maxBuffered int64 // records Produce may buffer before it blocks
+	failed      atomic.Int64
 }
 
 func NewKafka(cfg config.Kafka, log *slog.Logger, opts ...kgo.Opt) (*Kafka, error) {
@@ -34,14 +35,19 @@ func NewKafka(cfg config.Kafka, log *slog.Logger, opts ...kgo.Opt) (*Kafka, erro
 	if err != nil {
 		return nil, fmt.Errorf("kafka client: %w", err)
 	}
-	return &Kafka{client: cl, topics: cfg, log: log}, nil
+	maxBuffered, _ := cl.OptValue(kgo.MaxBufferedRecords).(int64)
+	return &Kafka{client: cl, topics: cfg, log: log, maxBuffered: maxBuffered}, nil
 }
 
 // Publish enqueues events and returns without waiting for acks. If the
 // producer buffer is full it blocks, which slows the websocket reader down
-// instead of dropping data silently.
+// instead of dropping data silently; it returns ctx's error if ctx ends while
+// it waits.
 func (k *Kafka) Publish(ctx context.Context, events []model.Event) error {
 	for _, e := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rec, err := k.record(e)
 		if err != nil {
 			return err
@@ -49,9 +55,27 @@ func (k *Kafka) Publish(ctx context.Context, events []model.Event) error {
 		if rec == nil {
 			continue // not published (e.g. book resync notices)
 		}
-		// Records outlive the caller's ctx: a reconnect or shutdown must not
-		// cancel data that is already buffered. Close flushes them.
+		if err := k.produce(ctx, rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// produce buffers one record. Buffered records outlive the caller's ctx: a
+// shutdown must not cancel data that Close is about to flush. Only while
+// Produce waits for buffer space does ctx apply, so a shutdown with Kafka
+// unreachable gives up the waiting record instead of hanging.
+func (k *Kafka) produce(ctx context.Context, rec *kgo.Record) error {
+	if k.maxBuffered <= 0 || k.client.BufferedProduceRecords() < k.maxBuffered {
 		k.client.Produce(context.Background(), rec, k.onDelivered)
+		return nil
+	}
+	recCtx, cancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(ctx, cancel)
+	k.client.Produce(recCtx, rec, k.onDelivered)
+	if !stop() {
+		return ctx.Err() // the record failed with context.Canceled
 	}
 	return nil
 }
