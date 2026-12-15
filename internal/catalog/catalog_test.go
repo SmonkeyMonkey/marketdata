@@ -53,3 +53,29 @@ func TestCacheFetchesOnceAndRefreshes(t *testing.T) {
 		t.Error("unknown exchange accepted")
 	}
 }
+
+// Readers use what load returned while other calls refresh the catalog; run
+// with -race.
+func TestReadsDoNotRaceWithRefresh(t *testing.T) {
+	c := New(0, map[string]Fetcher{"x": func(context.Context) ([]exchange.Instrument, error) {
+		return []exchange.Instrument{{Symbol: "A-USD"}}, nil
+	}}) // TTL 0: every call refreshes
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 200 {
+				if ok, err := c.Has(ctx, "x", "A-USD"); err != nil || !ok {
+					t.Errorf("Has = %v, %v", ok, err)
+					return
+				}
+				if list, err := c.Get(ctx, "x"); err != nil || len(list) != 1 {
+					t.Errorf("Get = %v, %v", list, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
